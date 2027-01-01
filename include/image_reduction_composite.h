@@ -67,6 +67,7 @@ namespace Legion {
       static CompositeFunction blendPixelsSlowly;
 
       static CompositeFunction blendPixelsFast__ONE__ADD__ONE_MINUS_SRC_ALPHA;
+      static CompositeFunction blendPixelsFast__ONE__ADD__ONE;
 
       typedef void (*ScaleFunction)(
         ImageReduction::PixelField,

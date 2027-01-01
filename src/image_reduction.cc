@@ -223,6 +223,12 @@ void ImageReduction::registerTasks() {
     registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
     registrar.set_leaf(true);
     Runtime::preregister_task_variant<composite_task>(registrar, "composite_task");
+#ifdef _OPENMP
+    TaskVariantRegistrar threaded(mCompositeTaskID, "composite_task");
+    threaded.add_constraint(ProcessorConstraint(Processor::OMP_PROC));
+    threaded.set_leaf(true);
+    Runtime::preregister_task_variant<composite_task>(threaded, "composite_task");
+#endif
   }
   {
     if(mDisplayTaskID == 0)

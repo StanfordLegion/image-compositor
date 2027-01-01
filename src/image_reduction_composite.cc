@@ -15,6 +15,8 @@
 
 #include "image_reduction_composite.h"
 
+#include <algorithm>
+
 namespace Legion {
 namespace Visualization {
 
@@ -948,6 +950,17 @@ inline void ImageReductionComposite::blendPixelsSlowly(const FieldAccessor<READ_
 
 typedef FieldAccessor<READ_WRITE, ImageReduction::PixelField, image_region_dimensions, coord_t, Realm::AffineAccessor<ImageReduction::PixelField, image_region_dimensions, coord_t> > field_accessor_t;
 
+namespace {
+// One row of one field: out = clamp(front + (1 - frontAlpha) * back)
+inline void blendRow(const float* front, const float* frontAlpha, const float* back, float* out, int width) {
+#pragma omp simd
+  for(int x = 0; x < width; ++x) {
+    const float sum = front[x] + back[x] * (1.0f - frontAlpha[x]);
+    out[x] = std::min(1.0f, std::max(0.0f, sum));
+  }
+}
+}
+
 inline void ImageReductionComposite::blendPixelsFast__ONE__ADD__ONE_MINUS_SRC_ALPHA(
   const field_accessor_t r0, const field_accessor_t g0, const field_accessor_t b0, const field_accessor_t a0, const field_accessor_t z0,
   const field_accessor_t userdata0,
@@ -958,6 +971,22 @@ inline void ImageReductionComposite::blendPixelsFast__ONE__ADD__ONE_MINUS_SRC_AL
   assert(mGlBlendFunctionSource == GL_ONE);
   assert(mGlBlendFunctionDestination == GL_ONE_MINUS_SRC_ALPHA);
   assert(mBlendEquation == GL_FUNC_ADD);
+
+  // Pixels that are next to each other in x, as they usually are: whole rows at once, on the threads of an OpenMP processor if this runs on one
+  const auto dense = [&](const field_accessor_t& f, int z) { return width < 2 || &f[1][0][z] - &f[0][0][z] == 1; };
+  if (dense(r0, Z0) && dense(g0, Z0) && dense(b0, Z0) && dense(a0, Z0) && dense(r1, Z1) && dense(g1, Z1) && dense(b1, Z1) && dense(a1, Z1)) {
+#pragma omp parallel for
+    for(int y = 0; y < height; ++y) {
+      float* const first[4] = {&r0[0][y][Z0], &g0[0][y][Z0], &b0[0][y][Z0], &a0[0][y][Z0]};
+      float* const second[4] = {&r1[0][y][Z1], &g1[0][y][Z1], &b1[0][y][Z1], &a1[0][y][Z1]};
+      for(int c = 0; c < 4; ++c) {  // (alpha last: the colours need it as it was)
+        if (flip) blendRow(second[c], second[3], first[c], first[c], width);
+        else blendRow(first[c], first[3], second[c], first[c], width);
+      }
+      if (flip) for(int c = 0; c < 4; ++c) std::copy(first[c], first[c] + width, second[c]);
+    }
+    return;
+  }
 
   if (flip) {
 
@@ -1086,6 +1115,30 @@ inline void ImageReductionComposite::blendPixelsFast__ONE__ADD__ONE_MINUS_SRC_AL
 
 }
 
+inline void ImageReductionComposite::blendPixelsFast__ONE__ADD__ONE(
+  const field_accessor_t r0, const field_accessor_t g0, const field_accessor_t b0, const field_accessor_t a0, const field_accessor_t z0,
+  const field_accessor_t userdata0,
+  const field_accessor_t r1, const field_accessor_t g1, const field_accessor_t b1, const field_accessor_t a1, const field_accessor_t z1,
+  const field_accessor_t userdata1,
+  int width, int height, int Z0, int Z1, bool flip)
+{
+  const auto dense = [&](const field_accessor_t& f, int z) { return width < 2 || &f[1][0][z] - &f[0][0][z] == 1; };
+  if (!(dense(r0, Z0) && dense(g0, Z0) && dense(b0, Z0) && dense(a0, Z0) && dense(r1, Z1) && dense(g1, Z1) && dense(b1, Z1) && dense(a1, Z1)))
+    return blendPixelsSlowly(r0, g0, b0, a0, z0, userdata0, r1, g1, b1, a1, z1, userdata1, width, height, Z0, Z1, flip);
+#pragma omp parallel for
+  for(int y = 0; y < height; ++y) {
+    float* const first[4] = {&r0[0][y][Z0], &g0[0][y][Z0], &b0[0][y][Z0], &a0[0][y][Z0]};
+    float* const second[4] = {&r1[0][y][Z1], &g1[0][y][Z1], &b1[0][y][Z1], &a1[0][y][Z1]};
+    for(int c = 0; c < 4; ++c) {
+      float* const a = first[c];
+      float* const b = second[c];
+#pragma omp simd
+      for(int x = 0; x < width; ++x) a[x] = std::min(1.0f, std::max(0.0f, a[x] + b[x]));
+      if (flip) std::copy(a, a + width, b);
+    }
+  }
+}
+
 ImageReductionComposite::CompositeFunction* ImageReductionComposite::compositeFunctionPointer(
   GLenum depthFunction, GLenum blendFunctionSource, GLenum blendFunctionDestination, GLenum blendEquation) 
 {
@@ -1109,6 +1162,9 @@ ImageReductionComposite::CompositeFunction* ImageReductionComposite::compositeFu
 
     if (mGlBlendFunctionSource == GL_ONE && mGlBlendFunctionDestination == GL_ONE_MINUS_SRC_ALPHA && mBlendEquation == GL_FUNC_ADD) {
       return blendPixelsFast__ONE__ADD__ONE_MINUS_SRC_ALPHA;
+    }
+    else if (mGlBlendFunctionSource == GL_ONE && mGlBlendFunctionDestination == GL_ONE && mBlendEquation == GL_FUNC_ADD) {
+      return blendPixelsFast__ONE__ADD__ONE;
     }
     else {
       std::cout << "mGlBlendFunctionSource: " << blendFunctionSource << std::endl;
